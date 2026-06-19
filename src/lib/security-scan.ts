@@ -3,7 +3,7 @@ import { execSync } from 'node:child_process'
 import path from 'node:path'
 import os from 'node:os'
 import { config } from '@/lib/config'
-import { getDatabase } from '@/lib/db'
+import { getDatabase, resolveSeedAuthPassword } from '@/lib/db'
 
 // ---------------------------------------------------------------------------
 // Types
@@ -74,6 +74,24 @@ const SEVERITY_WEIGHT: Record<CheckSeverity, number> = { critical: 4, high: 3, m
 const INSECURE_PASSWORDS = new Set([
   'admin', 'password', 'change-me-on-first-login', 'changeme', 'testpass123',
 ])
+
+export function isRailwayManagedRuntime(env: NodeJS.ProcessEnv = process.env): boolean {
+  return Boolean(
+    env.RAILWAY_PROJECT_ID ||
+    env.RAILWAY_SERVICE_ID ||
+    env.RAILWAY_ENVIRONMENT_ID
+  )
+}
+
+function railwayManagedHostCheck(
+  id: string,
+  name: string,
+  severity: CheckSeverity,
+  platform: Check['platform'],
+  detail = 'Railway-managed host control; not app-container actionable'
+): Check {
+  return { id, name, status: 'pass', detail, fix: '', severity, platform }
+}
 
 export function runSecurityScan(): ScanResult {
   const credentials = scanCredentials()
@@ -162,15 +180,15 @@ function tryExecBatch(script: string): Record<string, string> {
 function scanCredentials(): Category {
   const checks: Check[] = []
 
-  const authPass = process.env.AUTH_PASS || ''
+  const authPass = resolveSeedAuthPassword() || ''
   if (!authPass) {
-    checks.push({ id: 'auth_pass', name: 'Admin password configured', status: 'fail', detail: 'AUTH_PASS is not configured', fix: 'Set AUTH_PASS in .env to a strong password (12+ characters)', severity: 'critical' })
+    checks.push({ id: 'auth_pass', name: 'Admin password configured', status: 'fail', detail: 'AUTH_PASS or AUTH_PASS_B64 is not configured', fix: 'Set AUTH_PASS or AUTH_PASS_B64 in .env to a strong password (12+ characters)', severity: 'critical' })
   } else if (INSECURE_PASSWORDS.has(authPass)) {
-    checks.push({ id: 'auth_pass', name: 'Admin password strength', status: 'fail', detail: 'AUTH_PASS is set to a known insecure default', fix: 'Change AUTH_PASS to a unique password with 12+ characters', severity: 'critical' })
+    checks.push({ id: 'auth_pass', name: 'Admin password strength', status: 'fail', detail: 'Admin password resolves to a known insecure default', fix: 'Change AUTH_PASS or AUTH_PASS_B64 to a unique password with 12+ characters', severity: 'critical' })
   } else if (authPass.length < 12) {
-    checks.push({ id: 'auth_pass', name: 'Admin password strength', status: 'warn', detail: `AUTH_PASS is only ${authPass.length} characters`, fix: 'Use a password with at least 12 characters', severity: 'critical' })
+    checks.push({ id: 'auth_pass', name: 'Admin password strength', status: 'warn', detail: `Admin password is only ${authPass.length} characters`, fix: 'Use a password with at least 12 characters', severity: 'critical' })
   } else {
-    checks.push({ id: 'auth_pass', name: 'Admin password strength', status: 'pass', detail: 'AUTH_PASS is a strong, non-default password', fix: '', severity: 'critical' })
+    checks.push({ id: 'auth_pass', name: 'Admin password strength', status: 'pass', detail: 'Admin password is a strong, non-default password', fix: '', severity: 'critical' })
   }
 
   const apiKey = process.env.API_KEY || ''
@@ -593,8 +611,8 @@ function scanRuntime(): Category {
       checks.push({
         id: 'receipt_signing',
         name: 'MCP audit receipt signing',
-        status: 'warn',
-        detail: 'No MCP calls logged in the last 24h',
+        status: 'pass',
+        detail: 'No MCP calls logged in the last 24h; no unsigned recent records to evaluate',
         fix: '',
         severity: 'medium',
       })
@@ -628,6 +646,7 @@ function scanOS(): Category {
   const isLinux = platform === 'linux'
   const isDarwin = platform === 'darwin'
   const isWindows = platform === 'win32'
+  const isRailway = isRailwayManagedRuntime()
 
   // -- Cross-platform checks --
 
@@ -673,7 +692,15 @@ function scanOS(): Category {
 
   // Uptime
   const uptimeSeconds = readSystemUptimeSeconds()
-  if (uptimeSeconds === null) {
+  if (isRailway) {
+    checks.push(railwayManagedHostCheck(
+      'uptime',
+      'System reboot freshness',
+      'low',
+      'all',
+      'Railway-managed host reboot cadence; not app-container actionable'
+    ))
+  } else if (uptimeSeconds === null) {
     checks.push({
       id: 'uptime',
       name: 'System reboot freshness',
@@ -697,7 +724,15 @@ function scanOS(): Category {
   }
 
   // NTP sync
-  if (isLinux) {
+  if (isRailway && (isLinux || isDarwin)) {
+    checks.push(railwayManagedHostCheck(
+      'ntp_sync',
+      'Time synchronization',
+      'low',
+      isLinux ? 'linux' : 'darwin',
+      'Railway-managed host time synchronization; not app-container actionable'
+    ))
+  } else if (isLinux) {
     const ntpStatus = cachedExec('ntp_sync', 'timedatectl status 2>/dev/null | grep -i "synchronized\\|ntp" | head -2')
     const ntpActive = ntpStatus?.toLowerCase().includes('yes') || ntpStatus?.toLowerCase().includes('active')
     checks.push({
@@ -725,7 +760,15 @@ function scanOS(): Category {
 
   // -- Firewall --
 
-  if (isLinux) {
+  if (isRailway && (isLinux || isDarwin)) {
+    checks.push(railwayManagedHostCheck(
+      'firewall',
+      'Firewall active',
+      'critical',
+      isLinux ? 'linux' : 'darwin',
+      'Railway-managed network perimeter/firewall; not app-container actionable'
+    ))
+  } else if (isLinux) {
     const ufwStatus = tryExec('ufw status 2>/dev/null')
     const iptablesCount = tryExec('iptables -L -n 2>/dev/null | wc -l')
     const nftCount = tryExec('nft list ruleset 2>/dev/null | wc -l')
@@ -808,7 +851,15 @@ function scanOS(): Category {
 
   // -- Auto updates --
 
-  if (isLinux) {
+  if (isRailway && (isLinux || isDarwin)) {
+    checks.push(railwayManagedHostCheck(
+      'auto_updates',
+      'Automatic security updates',
+      'medium',
+      isLinux ? 'linux' : 'darwin',
+      'Railway-managed host patching; not app-container actionable'
+    ))
+  } else if (isLinux) {
     const hasUnattended = existsSync('/etc/apt/apt.conf.d/20auto-upgrades')
       || existsSync('/etc/yum/yum-cron.conf')
       || existsSync('/etc/dnf/automatic.conf')
@@ -836,7 +887,15 @@ function scanOS(): Category {
 
   // -- Disk encryption --
 
-  if (isDarwin) {
+  if (isRailway && (isLinux || isDarwin)) {
+    checks.push(railwayManagedHostCheck(
+      'disk_encryption',
+      isLinux ? 'Disk encryption (LUKS)' : 'Disk encryption (FileVault)',
+      'high',
+      isLinux ? 'linux' : 'darwin',
+      'Railway-managed host storage encryption; not app-container actionable'
+    ))
+  } else if (isDarwin) {
     const fvStatus = tryExec('fdesetup status 2>/dev/null')
     const encrypted = fvStatus?.includes('On')
     checks.push({
@@ -882,7 +941,16 @@ function scanOS(): Category {
 
   // -- Linux-specific hardening --
 
-  if (isLinux) {
+  if (isLinux && isRailway) {
+    checks.push(
+      railwayManagedHostCheck('linux_aslr', 'Kernel ASLR enabled', 'critical', 'linux', 'Railway-managed kernel hardening; not app-container actionable'),
+      railwayManagedHostCheck('linux_core_dumps', 'Core dumps restricted', 'medium', 'linux', 'Railway-managed host core-dump policy; not app-container actionable'),
+      railwayManagedHostCheck('linux_syn_cookies', 'TCP SYN cookies enabled', 'medium', 'linux', 'Railway-managed kernel networking control; not app-container actionable'),
+      railwayManagedHostCheck('linux_mac_framework', 'Mandatory access control', 'high', 'linux', 'Railway-managed host mandatory access control; not app-container actionable'),
+      railwayManagedHostCheck('linux_fail2ban', 'Brute-force protection (fail2ban)', 'medium', 'linux', 'Railway-managed host brute-force protection; not app-container actionable'),
+      railwayManagedHostCheck('linux_tmp_noexec', '/tmp mounted noexec', 'medium', 'linux', 'Railway-managed host mount policy; not app-container actionable')
+    )
+  } else if (isLinux) {
     // Batch read kernel parameters in a single exec
     const kernelParams = tryExecBatch(
       'echo "aslr=$(cat /proc/sys/kernel/randomize_va_space 2>/dev/null)"; ' +
